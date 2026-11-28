@@ -5440,7 +5440,7 @@ Save_IPSets() {
 			END { if (close(entries) || invalid || creates != 4) exit 1 }
 		' "$saveipsetraw" > "$saveipsetwork" \
 		|| ! rm -f "$saveipsetraw" \
-		|| ! LC_ALL=C sort -k2,2 -k3,3 "$saveipsetadds" >> "$saveipsetwork" \
+		|| ! LC_ALL=C sort "$saveipsetadds" >> "$saveipsetwork" \
 		|| [ ! -s "$saveipsetwork" ]; then
 		rm -f "$saveipsetraw" "$saveipsetadds" "$saveipsetwork" "$saveipsettmp"
 		Log error "Failed To Save IPSet Data - Existing File Retained"
