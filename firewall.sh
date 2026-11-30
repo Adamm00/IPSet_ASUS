@@ -10,7 +10,7 @@
 #                                                                                                           #
 #                                 Router Firewall And Security Enhancements                                 #
 #                             By Adamm -  https://github.com/Adamm00/IPSet_ASUS                             #
-#                                           31/10/2026 - v9.1.1                                             #
+#                                           30/11/2026 - v9.1.2                                             #
 #############################################################################################################
 
 
@@ -4430,12 +4430,13 @@ Replace_Range_IPSet_Entries() {
 	# The single IPSet swap is atomic, so interruption cannot expose a partial set.
 	rangereplacemarker="$1"
 	rangereplaceinput="$2"
+	# The country transaction owns this snapshot until commit or rollback.
+	rangereplacesnapshot="$3"
 	rangereplacetmp="Skynet-Ranges-Tmp"
 	cleanupipsets="${cleanupipsets}${cleanupipsets:+ }${rangereplacetmp}"
-	rangereplacesnapshot="$TMP_DIR/range-replace-old.$$"
 	rangereplacerestore="$TMP_DIR/range-replace-new.$$"
 
-	if ! ipset save Skynet-BlockedRanges > "$rangereplacesnapshot" 2>/dev/null \
+	if [ ! -s "$rangereplacesnapshot" ] \
 		|| ! awk -v marker="$rangereplacemarker" -v target="$rangereplacetmp" '
 			$1 == "add" && $2 == "Skynet-BlockedRanges" && !index($0, marker) {
 				$2 = target
@@ -4446,7 +4447,7 @@ Replace_Range_IPSet_Entries() {
 			{ $2 = target; print }
 			END { if (invalid || NR == 0) exit 1 }
 		' "$rangereplaceinput" >> "$rangereplacerestore"; then
-		rm -f "$rangereplacesnapshot" "$rangereplacerestore"
+		rm -f "$rangereplacerestore"
 		return 1
 	fi
 
@@ -4455,7 +4456,7 @@ Replace_Range_IPSet_Entries() {
 	if ! Create_Sized_IPSet "$rangereplacetmp" Skynet-BlockedRanges "$rangereplacecount" \
 		|| ! ipset restore -! < "$rangereplacerestore"; then
 		Destroy_IPSets "$rangereplacetmp"
-		rm -f "$rangereplacesnapshot" "$rangereplacerestore"
+		rm -f "$rangereplacerestore"
 		return 1
 	fi
 
@@ -4463,12 +4464,12 @@ Replace_Range_IPSet_Entries() {
 	if ! ipset swap "$rangereplacetmp" Skynet-BlockedRanges; then
 		Destroy_IPSets "$rangereplacetmp"
 		Set_Cleanup_Traps
-		rm -f "$rangereplacesnapshot" "$rangereplacerestore"
+		rm -f "$rangereplacerestore"
 		return 1
 	fi
 	Destroy_IPSets "$rangereplacetmp"
 	Set_Cleanup_Traps
-	rm -f "$rangereplacesnapshot" "$rangereplacerestore"
+	rm -f "$rangereplacerestore"
 }
 
 Strip_Domain() {
@@ -6525,7 +6526,12 @@ History_Stats_Index() {
 	statsactivityclock="$(date -d "@$statsactivityfrom" '+%M %S')" || return 1
 	statsactivitybase="$(printf '%s\n' "$statsactivityclock" | awk -v epoch="$statsactivityfrom" '{printf "%.0f",epoch-$1*60-$2}')"
 	statsactivitybuckets="$(((statsactivityuntil - statsactivitybase + 3599) / 3600))"
-	historystatsquery="BEGIN; SELECT count(*),count(DISTINCT CASE WHEN kind IN (1,3,5) THEN src WHEN kind=2 THEN dst END),coalesce(strftime('%m %d %H:%M:%S',min(ts),'unixepoch','localtime'),''),coalesce(strftime('%m %d %H:%M:%S',max(ts),'unixepoch','localtime'),'') FROM events;"
+	if [ "$1" = "webui" ]; then
+		# The WebUI uses the date span. Separate MIN and MAX lookups use the time index.
+		historystatsquery="BEGIN; SELECT '', '', coalesce(strftime('%m %d %H:%M:%S',(SELECT min(ts) FROM events),'unixepoch','localtime'),''),coalesce(strftime('%m %d %H:%M:%S',(SELECT max(ts) FROM events),'unixepoch','localtime'),'');"
+	else
+		historystatsquery="BEGIN; SELECT count(*),count(DISTINCT CASE WHEN kind IN (1,3,5) THEN src WHEN kind=2 THEN dst END),coalesce(strftime('%m %d %H:%M:%S',min(ts),'unixepoch','localtime'),''),coalesce(strftime('%m %d %H:%M:%S',max(ts),'unixepoch','localtime'),'') FROM events;"
+	fi
 	# Exact rolling boundaries retain partial first/current hours and protocol filtering.
 	historystatsquery="$historystatsquery WITH RECURSIVE buckets(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM buckets WHERE $statsactivitybase+(n+1)*3600<$statsactivityuntil), activity AS (SELECT CAST((ts-$statsactivitybase)/3600 AS INTEGER) AS bucket,kind,count(*) AS hits FROM events WHERE ts>=$statsactivityfrom AND ts<$statsactivityuntil$historystatsprotocol GROUP BY 1,2) SELECT strftime('%H',$statsactivitybase+n*3600,'unixepoch','localtime'),coalesce(sum(CASE kind WHEN 1 THEN hits END),0),coalesce(sum(CASE kind WHEN 2 THEN hits END),0),coalesce(sum(CASE kind WHEN 3 THEN hits END),0),coalesce(sum(CASE kind WHEN 4 THEN hits END),0),coalesce(sum(CASE kind WHEN 5 THEN hits END),0) FROM buckets LEFT JOIN activity ON bucket=n GROUP BY n ORDER BY n;"
 	# Destination charts share one aggregation, retaining separate first/last IDs
@@ -12368,7 +12374,7 @@ Dispatch_Ban() {
 			done
 
 			Begin_Country_Policy || { echo "[*] Failed To Snapshot Existing Country State"; echo; exit 1; }
-			if ! Replace_Range_IPSet_Entries "Country: " "$countrytmp"; then
+			if ! Replace_Range_IPSet_Entries "Country: " "$countrytmp" "$countrypolicydir/live"; then
 				Restore_Country_Policy
 				rm -f "$countrytmp"
 				echo "[*] Failed To Apply Country Bans"
@@ -17112,7 +17118,7 @@ Load_Menu() {
 if [ "$1" != "collect" ]; then printf '\033[?7l'; fi
 if [ "$1" != "amtmupdate" ] && [ "$1" != "collect" ]; then
 	clear
-	sed -n '2,14p' "$0"
+	sed -n -e '2,14p' -e '14q' "$0"
 fi
 
 if [ -L /tmp/skynet ] || ! mkdir -p /tmp/skynet || ! chmod 700 /tmp/skynet; then
