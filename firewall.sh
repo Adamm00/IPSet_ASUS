@@ -10,7 +10,7 @@
 #                                                                                                           #
 #                                 Router Firewall And Security Enhancements                                 #
 #                             By Adamm -  https://github.com/Adamm00/IPSet_ASUS                             #
-#                                           30/11/2026 - v9.1.2                                             #
+#                                           04/12/2026 - v9.1.3                                             #
 #############################################################################################################
 
 
@@ -5430,42 +5430,43 @@ Save_IPSets() {
 	saveipsetadds="$TMP_DIR/skynet.ipset.adds.$$"
 	saveipsetwork="$TMP_DIR/skynet.ipset"
 	saveipsettmp="${skynetipset}.tmp.$$"
-	if ! { ipset save Skynet-Whitelist && ipset save Skynet-Blacklist \
-		&& ipset save Skynet-BlockedRanges && ipset save Skynet-IOT; } > "$saveipsetraw" 2>/dev/null \
-		|| [ ! -s "$saveipsetraw" ] \
-		|| ! awk -v entries="$saveipsetadds" '
+	saveipsetstage="open temporary export"
+	if {
+		for saveipsetname in Skynet-Whitelist Skynet-Blacklist Skynet-BlockedRanges Skynet-IOT; do
+			saveipsetstage="export $saveipsetname"
+			ipset save "$saveipsetname" || { saveipsetstage="$saveipsetstage, exit $?"; break; }
+			saveipsetstage=""
+		done
+		[ -z "$saveipsetstage" ]
+	} 2>/dev/null > "$saveipsetraw" \
+		&& saveipsetstage="empty temporary export" && [ -s "$saveipsetraw" ] \
+		&& saveipsetstage="validate and stage temporary export" && awk -v entries="$saveipsetadds" '
 			BEGIN { printf "%s", "" > entries }
 			$1 == "create" { creates++; print; next }
 			$1 == "add" { print > entries; next }
 			{ invalid = 1; exit 1 }
 			END { if (close(entries) || invalid || creates != 4) exit 1 }
 		' "$saveipsetraw" > "$saveipsetwork" \
-		|| ! rm -f "$saveipsetraw" \
-		|| ! LC_ALL=C sort "$saveipsetadds" >> "$saveipsetwork" \
-		|| [ ! -s "$saveipsetwork" ]; then
-		rm -f "$saveipsetraw" "$saveipsetadds" "$saveipsetwork" "$saveipsettmp"
-		Log error "Failed To Save IPSet Data - Existing File Retained"
-		return 1
+		&& saveipsetstage="remove temporary export" && rm -f "$saveipsetraw" \
+		&& saveipsetstage="sort temporary snapshot" && LC_ALL=C sort "$saveipsetadds" >> "$saveipsetwork" \
+		&& saveipsetstage="empty sorted snapshot" && [ -s "$saveipsetwork" ]; then
+		rm -f "$saveipsetraw" "$saveipsetadds"
+		if cmp -s "$saveipsetwork" "$skynetipset" 2>/dev/null \
+			|| { saveipsetstage="copy snapshot to install storage" && cp -f "$saveipsetwork" "$saveipsettmp" \
+				&& saveipsetstage="set snapshot permissions" && chmod 600 "$saveipsettmp" \
+				&& saveipsetstage="publish snapshot on install storage" && mv -f "$saveipsettmp" "$skynetipset"; }; then
+			rm -f "$saveipsetwork"
+			rm -f "$DURABLE_PENDING"
+			return 0
+		fi
 	fi
-	rm -f "$saveipsetraw" "$saveipsetadds"
-	if cmp -s "$saveipsetwork" "$skynetipset" 2>/dev/null; then
-		rm -f "$saveipsetwork"
-		rm -f "$DURABLE_PENDING"
-		return 0
-	fi
-	if cp -f "$saveipsetwork" "$saveipsettmp" && chmod 600 "$saveipsettmp" \
-		&& mv -f "$saveipsettmp" "$skynetipset"; then
-		rm -f "$saveipsetwork"
-		rm -f "$DURABLE_PENDING"
-		return 0
-	fi
-	rm -f "$saveipsetwork" "$saveipsettmp"
-	Log error "Failed To Save IPSet Data - Existing File Retained"
+	rm -f "$saveipsetraw" "$saveipsetadds" "$saveipsetwork" "$saveipsettmp"
+	Log error "Failed To Save IPSet Data - Existing File Retained (${1:+$1: }$saveipsetstage)"
 	return 1
 }
 
 Require_Save_IPSets() {
-	Save_IPSets && return 0
+	Save_IPSets "$@" && return 0
 	echo "[*] Failed To Save Changes"
 	echo
 	exit 1
@@ -13346,9 +13347,11 @@ Ensure_Startup_Stats() {
 
 Confirm_Firewall_Ready() {
 	[ "${firewallconfirmed:-0}" != "1" ] || return 0
-	Check_IPSets && Check_IPTables || return 1
+	Check_IPSets || { Log error -s "Firewall-Start IPSet Verification Failed (${fail% })"; return 1; }
+	Check_IPTables || { Log error -s "Firewall-Start Firewall Rule Verification Failed (${fail% })"; return 1; }
 	if ! printf '%s.%s\n' "$(Uptime_Seconds)" "$$" > "$TMP_DIR/firewall.ready" \
 		|| ! chmod 600 "$TMP_DIR/firewall.ready" || ! mv -f "$TMP_DIR/firewall.ready" "$FIREWALL_READY"; then
+		Log error -s "Firewall-Start Failed To Publish Protection Readiness"
 		return 1
 	fi
 	firewallconfirmed="1"
@@ -13376,7 +13379,7 @@ Ensure_Startup_Runtime() {
 	esac
 	if Is_Enabled "$autoupdate"; then Load_Cron autoupdate || return 1
 	else Load_Cron checkupdate || return 1; fi
-	Load_Cron maintenance collect rules || return 1
+	Load_Cron maintenance collect rules || { Log error -s "Firewall-Start Failed To Schedule Maintenance, History Collection Or Rule Refresh"; return 1; }
 	Load_Cron countries || Log error -s "Failed To Update Country Refresh Schedule"
 	if [ -n "$countrylist" ] && [ ! -s "$skynetloc/lists/countries/.manifest" ]; then startupcountryrefresh="1"; fi
 	startupwebuistatus="0"
@@ -13494,10 +13497,10 @@ Dispatch_Start() {
 		return 0
 	fi
 
-	Wait_For_Lock "$@" || return 1
+	Wait_For_Lock "$@" || { Log error -s "Firewall-Start Could Not Acquire State Lock"; return 1; }
 	# Another queued firewall event may have completed the v8 upgrade while
 	# this process waited. Reload its committed version before checking policy.
-	Load_Config || return 1
+	Load_Config || { Log error -s "Firewall-Start Could Not Reload Skynet Configuration"; return 1; }
 	if [ ! -f "$STARTUP_PENDING" ] && Check_IPSets && Validate_Rule_Registry "$skynetrules" && ! V8_Upgrade_Pending; then
 		if Time_Is_Ready && Time_Dependent_State_Pending; then
 			Activate_Time_Dependent_State || return 1
@@ -13568,23 +13571,31 @@ Restart_Firewall_Confirmed() {
 	# Merlin can return success even when it drops a service notification. A new
 	# successful firewall-start generation and verified live rules prove completion.
 	restartgeneration="$(cat "$FIREWALL_READY" 2>/dev/null)"
-	Request_Service_Restart restart_firewall || { Log error -s "Firewall Restart Request Failed"; return 1; }
+	Request_Service_Restart restart_firewall || { Log error -s "Firewall Restart Request Failed${2:+ ($2)}"; return 1; }
 	[ "${installwaiting:-0}" != "1" ] || echo "[i] Waiting For Skynet Startup..."
 	restartattempt="0"
+	restartfailure="no new firewall-start confirmation"
 	while [ "$restartattempt" -lt 300 ]; do
 		restartcurrent="$(cat "$FIREWALL_READY" 2>/dev/null)"
-		if [ -n "$restartcurrent" ] && [ "$restartcurrent" != "$restartgeneration" ] \
-			&& Load_Config fresh && Check_IPSets && Check_IPTables; then
-			if [ "$1" != "quiet" ]; then
-				Queue_Action success system refresh firewall lifecycle "Skynet" "Firewall rebuilt and protection verified" \
-					|| Log error -s "Failed To Queue Firewall Restart Action"
+		if [ -n "$restartcurrent" ] && [ "$restartcurrent" != "$restartgeneration" ]; then
+			if ! Load_Config fresh; then
+				restartfailure="configuration reload failed after firewall-start"
+			elif ! Check_IPSets; then
+				restartfailure="IPSet verification failed after firewall-start: ${fail% }"
+			elif ! Check_IPTables; then
+				restartfailure="firewall rule verification failed after firewall-start: ${fail% }"
+			else
+				if [ "$1" != "quiet" ]; then
+					Queue_Action success system refresh firewall lifecycle "Skynet" "Firewall rebuilt and protection verified" \
+						|| Log error -s "Failed To Queue Firewall Restart Action"
+				fi
+				return 0
 			fi
-			return 0
 		fi
 		sleep 1
 		restartattempt=$((restartattempt + 1))
 	done
-	Log error -s "Firewall Restart Not Confirmed - Check Firewall-Start And Router Logs"
+	Log error -s "Firewall Restart Not Confirmed (${2:+$2: }$restartfailure) - Check Firewall-Start And Router Logs"
 	return 1
 }
 
@@ -13659,10 +13670,12 @@ Rollback_Update() {
 	fi
 	Log info "Restarting Firewall Service"
 	Release_Lock
-	Restart_Firewall_Confirmed quiet || {
+	if ! Restart_Firewall_Confirmed quiet "update rollback"; then
 		Log error "Firewall Restart Failed - Run ( service restart_firewall )"
 		updaterollbackstatus="1"
-	}
+	elif [ "$updaterollbackstatus" = "0" ]; then
+		Log info "Previous Skynet Files Restored - Firewall Restart Confirmed"
+	fi
 	return "$updaterollbackstatus"
 }
 
@@ -13714,7 +13727,7 @@ Dispatch_Update() {
 		mkdir -p "${skynetloc}/webui" || { rm -f "$updatetmp"; Log error "Failed To Prepare WebUI Directory"; echo; exit 1; }
 		if ! Download_File "webui/skynet.asp" "${skynetloc}/webui/skynet.asp" "$2" stage; then
 			rm -f "$updatetmp"
-			Log error "Skynet Update Failed - Existing Files Retained"
+			Log error "Skynet Update Failed While Staging WebUI - Existing Files Retained"
 			echo
 			exit 1
 		fi
@@ -13735,34 +13748,31 @@ Dispatch_Update() {
 			exit 1
 		fi
 		echo "[i] Saving Changes"
-		Require_Save_IPSets
+		Require_Save_IPSets "before update to $remotever"
 		echo "[i] Unloading Skynet Components"
 		updateactive="1"
 		# Any recovery restart must also reinstall per-boot cron/WebUI state,
 		# even if a partial unload left the existing IPSets intact.
-		if ! rm -f "$STARTUP_READY" || ! Unload_Cron "all" \
-			|| ! Unload_Skynet_Firewall_Rules || ! Unload_IPSets || ! Uninstall_WebUI_Page; then
-			Log error "Failed To Unload Skynet Components - Restoring Previous Installation"
+		if ! { updatestage="startup readiness"; rm -f "$STARTUP_READY" \
+			&& updatestage="scheduled jobs" && Unload_Cron "all" \
+			&& updatestage="firewall rules" && Unload_Skynet_Firewall_Rules \
+			&& updatestage="IPSets" && Unload_IPSets \
+			&& updatestage="WebUI" && Uninstall_WebUI_Page; }; then
+			Log error "Failed To Unload Skynet Components ($updatestage) - Restoring Previous Installation"
 			echo
 			exit 1
 		fi
-		updatefailed="0"
-		if [ "$updatewebuichanged" = "1" ] \
-			&& ! mv -f "$updatewebuitmp" "${skynetloc}/webui/skynet.asp"; then
-			updatefailed="1"
-		fi
-		if [ "$updatefailed" = "0" ] && ! mv -f "$updatetmp" "$updatescripttarget"; then
-			updatefailed="1"
-		fi
-		if [ "$updatefailed" = "1" ]; then
-			Log error "Skynet Update Failed - Restoring Previous Files"
+		if ! { updatestage="publish WebUI"; { [ "$updatewebuichanged" != "1" ] \
+			|| mv -f "$updatewebuitmp" "${skynetloc}/webui/skynet.asp"; } \
+			&& updatestage="publish script" && mv -f "$updatetmp" "$updatescripttarget"; }; then
+			Log error "Skynet Update Failed ($updatestage) - Restoring Previous Files"
 			echo
 			exit 1
 		fi
 		Log info "Restarting Firewall Service"
 		# The startup hook must acquire the state lock before it can confirm recovery.
 		Release_Lock
-		if Restart_Firewall_Confirmed quiet; then
+		if Restart_Firewall_Confirmed quiet "update to $remotever"; then
 			updateactive="0"
 			echo
 			exit 0
@@ -14749,10 +14759,25 @@ Debug_Info() {
 	printf '╔═════════════════════ Logging ═════════════════════════════════════════════════════════════════════════════╗\n'
 	Print_Info_Row "Syslog" "$syslogloc"
 	Print_Info_Row "Rotated Syslog" "$syslog1loc"
+	if [ ! -e "$syslogloc" ]; then debugsyslogmodified="File missing"
+	elif [ ! -r "$syslogloc" ]; then debugsyslogmodified="File unreadable"
+	else debugsyslogmodified="$(date -r "$syslogloc" '+%d/%m/%Y %I:%M:%S %p' 2>/dev/null)" || debugsyslogmodified="Unavailable"; fi
+	Print_Info_Row "Syslog File Modified" "$debugsyslogmodified"
 	debuglogdisplay="${skynetloc}/history.db"
 	Print_Info_Row "Skynet Log"       "$debuglogdisplay"
 	SZ="$(History_Used_Size 2>/dev/null)" || SZ=""
 	printf '║ └── %-16s │ %-82s ║\n' "Used/Total" "${SZ:-Not initialized} / ${logsize}MB"
+	if debughistoryepoch="$(History_Read "SELECT value FROM meta WHERE key='collected';" 2>/dev/null)"; then
+		debughistoryimport="$(Format_Threat_Feed_Time "$debughistoryepoch")"
+	else debughistoryimport="Unavailable"; fi
+	Print_Info_Row "Last History Import" "$debughistoryimport"
+	debugcronstatus="0"
+	Check_Cron || debugcronstatus="1"
+	if Is_Enabled "$logmode"; then
+		if printf '%s\n' "$checkcronjobs" | grep -qF 'sh /jffs/scripts/firewall collect #Skynet_collect#'; then debugcollectstatus="Scheduled"
+		else debugcollectstatus="Schedule not found"; fi
+		Print_Info_Row "History Collection" "$debugcollectstatus"
+	fi
 	if [ -n "$countrylist" ]; then
 		countries="$countrylist"
 		if [ "${#countries}" -gt 82 ]; then
@@ -14836,7 +14861,7 @@ Debug_Info() {
 	else result="$(Red "[Failed]")"; fi
 	printf '%-80s ║\n' "$result"
 	printf "║ %-33s ║ " "Cron Jobs"
-	if Check_Cron; then result="$(Grn "[Passed]")"; passedtests="$((passedtests + 1))"; else result="$(Red "[Failed]")"; fi
+	if [ "$debugcronstatus" = "0" ]; then result="$(Grn "[Passed]")"; passedtests="$((passedtests + 1))"; else result="$(Red "[Failed]")"; fi
 	printf '%-80s ║\n' "$result"
 	printf "║ %-33s ║ " "NTP Sync"
 	if [ "$(nvram get ntp_ready)" = "1" ]; then result="$(Grn "[Passed]")"; passedtests="$((passedtests + 1))"; else result="$(Red "[Failed]")"; fi
