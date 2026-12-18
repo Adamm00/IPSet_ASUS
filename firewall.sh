@@ -10127,7 +10127,10 @@ Syslog_File_In_Use() {
 	return 1
 }
 
-Filter_Syslog_Cleanup() {
+Filter_Syslog_Cleanup() (
+	# BusyBox awk can return success on a short write. Let cat check writes
+	# and keep awk's exit status (including 3 for no changes) on success.
+	set -o pipefail
 	# During uninstall discard only Skynet-owned messages. Generic firmware DROP
 	# records remain in syslog; ordinary collection still archives those records.
 	awk -v uninstall="${sysloguninstall:-0}" -v requirechange="${2:-0}" '
@@ -10136,8 +10139,8 @@ Filter_Syslog_Cleanup() {
 		uninstall != 1 && /kernel: DROP IN=/ {removed=1; next}
 		{print}
 		END {if (requirechange == 1 && !removed) exit 3}
-	' "$1"
-}
+	' "$1" | cat
+)
 
 History_Drain_Syslog_Cleanup() (
 	cleansource="$1"
