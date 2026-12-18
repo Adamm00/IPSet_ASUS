@@ -10197,6 +10197,19 @@ History_Drain_Syslog_Cleanup() (
 	rmdir "$cleandir"
 )
 
+Stage_Syslog_Cleanup() (
+	stageoriginal="$1"; stageposition="$2"; stagedir="$3"
+	# The log can grow while cp copies it to preserve owner and mode. Limit
+	# scratch files to 1 MiB (512-byte blocks in ash) and let cp report EFBIG.
+	if [ "$stagedir" = "$TMP_DIR" ]; then
+		trap '' XFSZ
+		ulimit -f 2048 || return 1
+	fi
+	head -c "$stageposition" "$stageoriginal" > "$stagedir/snapshot" || return 1
+	[ "$(wc -c < "$stagedir/snapshot")" = "$stageposition" ] || return 1
+	cp -p "$stageoriginal" "$stagedir/kept"
+)
+
 History_Clean_Syslog_Source() (
 	# Only the committed prefix is cleaned. Late writes remain in a hard-linked
 	# original until collected; replacing the pathname never destroys that tail.
@@ -10217,13 +10230,18 @@ History_Clean_Syslog_Source() (
 	cleanactual="$(df -P "$cleandir/original" | awk 'NR==2 {print $1}'):$(ls -di "$cleandir/original" | awk '{print $1}')"
 	[ "$cleanactual" = "$cleanidentity" ] || return 1
 	printf '%s\n' "$cleanposition" > "$cleandir/offset" || return 1
-	head -c "$cleanposition" "$cleandir/original" > "$cleandir/snapshot" || return 1
-	[ "$(wc -c < "$cleandir/snapshot")" = "$cleanposition" ] || return 1
-	if [ "$cleananchorsize" -gt 0 ]; then
-		[ "$(tail -c "$cleananchorsize" "$cleandir/snapshot" | md5sum | cut -d ' ' -f1)" = "$cleananchor" ] || return 1
+	# Avoid writing disposable copies to flash for ordinary firmware logs.
+	# Large logs and a full temporary filesystem keep the original path.
+	cleanwork="$TMP_DIR"
+	if [ "$cleanposition" -gt 1048576 ] || ! Stage_Syslog_Cleanup "$cleandir/original" "$cleanposition" "$cleanwork" 2>/dev/null; then
+		rm -f "$cleanwork/snapshot" "$cleanwork/kept"
+		cleanwork="$cleandir"
+		Stage_Syslog_Cleanup "$cleandir/original" "$cleanposition" "$cleanwork" || return 1
 	fi
-	cp -p "$cleandir/original" "$cleandir/kept" || return 1
-	Filter_Syslog_Cleanup "$cleandir/snapshot" 1 > "$cleandir/kept"
+	if [ "$cleananchorsize" -gt 0 ]; then
+		[ "$(tail -c "$cleananchorsize" "$cleanwork/snapshot" | md5sum | cut -d ' ' -f1)" = "$cleananchor" ] || return 1
+	fi
+	Filter_Syslog_Cleanup "$cleanwork/snapshot" 1 > "$cleanwork/kept"
 	case "$?" in
 		0) ;;
 		3)
@@ -10233,6 +10251,8 @@ History_Clean_Syslog_Source() (
 		;;
 		*) return 1 ;;
 	esac
+	# Keep the recovery marker and atomic rename on the source filesystem.
+	[ "$cleanwork" = "$cleandir" ] || cp -p "$cleanwork/kept" "$cleandir/kept" || return 1
 	touch "$cleandir/ready" || return 1
 	# Stop logger rotation only for the final identity check and rename, not for
 	# parsing or database work. A watchdog resumes writers if collection exits.
